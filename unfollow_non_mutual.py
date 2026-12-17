@@ -18,15 +18,46 @@ HEADERS = {
     "Accept": "application/vnd.github.v3+json"
 }
 
+def github_request(method, url, expected=200):
+    try:
+        response = method(url, headers=HEADERS, timeout=30)
+    except requests.RequestException as exc:
+        raise SystemExit(f"GitHub request failed ({type(exc).__name__}) for {url}") from None
+    if response.status_code != expected:
+        hint = {
+            401: "GitHub rejected GITHUB_TOKEN. Check for an invalid, expired or revoked token.",
+            403: "Check token permissions and API rate limits.",
+            404: "Check the username and token access.",
+            429: "Rate limit reached. Try again later.",
+        }.get(response.status_code, "Request failed.")
+        raise SystemExit(f"GitHub HTTP {response.status_code} for {url}. {hint}")
+    return response
+
+
+def verify_account():
+    missing = [name for name, value in (("GITHUB_TOKEN", GITHUB_TOKEN),
+                                       ("GITHUB_USERNAME", GITHUB_USERNAME))
+               if not value or not value.strip()]
+    if missing:
+        raise SystemExit(f"Missing {', '.join(missing)}. Set in .env or your shell.")
+    login = github_request(requests.get, f"{BASE_URL}/user").json()["login"]
+    if login.casefold() != GITHUB_USERNAME.casefold():
+        raise SystemExit("Token belongs to a different account than GITHUB_USERNAME.")
+    print(f"Authenticated as {login}")
+
+
 def get_paginated_list(url):
     """Fetch all pages of a paginated GitHub API response."""
     results = set()
     page = 1
     while True:
-        response = requests.get(f"{url}?per_page=100&page={page}", headers=HEADERS)
-        if response.status_code != 200 or not response.json():
+        response = github_request(requests.get, f"{url}?per_page=100&page={page}")
+        users = response.json()
+        if not isinstance(users, list):
+            raise SystemExit("Unexpected GitHub list response.")
+        if not users:
             break
-        results.update(user['login'] for user in response.json())
+        results.update(user['login'] for user in users)
         page += 1
     return results
 
@@ -45,11 +76,8 @@ def unfollow_users(users_to_unfollow, dry_run=False):
             print(f"🔍 Would unfollow {user} (dry-run mode)")
         else:
             url = f"{BASE_URL}/user/following/{user}"
-            response = requests.delete(url, headers=HEADERS)
-            if response.status_code == 204:
-                print(f"✅ Unfollowed {user}")
-            else:
-                print(f"❌ Failed to unfollow {user}: {response.status_code} - {response.text}")
+            github_request(requests.delete, url, expected=204)
+            print(f"✅ Unfollowed {user}")
             time.sleep(1)  # Avoid rate limits
 
 if __name__ == "__main__":
@@ -57,6 +85,7 @@ if __name__ == "__main__":
     parser.add_argument("--dry-run", action="store_true", help="Preview unfollow actions without executing them.")
     args = parser.parse_args()
 
+    verify_account()
     following = get_following()
     followers = get_followers()
 
